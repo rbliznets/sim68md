@@ -86,6 +86,8 @@ SIM68MD *SIM68MD::init(SGPSConfig *cfg)
 	{
 		// Create instance and initialize base task class
 		theSingleInstance = new SIM68MD(cfg);
+		// Подписка на task watchdog: ожидание в цикле ограничено TASK_MAX_BLOCK_TIME
+		theSingleInstance->mWdtSubscribe = true;
 		theSingleInstance->CBaseTask::init(GPSTASK_NAME, GPSTASK_STACKSIZE, cfg->prior, GPSTASK_LENGTH, cfg->cpu);
 		// Add task queue to queue set
 		xQueueAddToSet(theSingleInstance->mTaskQueue, theSingleInstance->mQueueSet);
@@ -528,6 +530,8 @@ void SIM68MD::run()
 			}
 		}
 		// Process events from queues
+		// Сброс task watchdog: цикл использует xQueueSelectFromSet, а не getMessage
+		wdtReset();
 		if ((xActivatedMember = xQueueSelectFromSet(mQueueSet, TASK_MAX_BLOCK_TIME)) != nullptr)
 		{
 			// Process UART events
