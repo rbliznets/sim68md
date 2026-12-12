@@ -33,7 +33,7 @@ nmea_position_parse(char *s, nmea_position *pos)
 	}
 
 	/* decimal minutes */
-	if (NULL == (cursor = strchr(s, '.'))) {
+	if (NULL == (cursor = strchr(s, '.')) || (cursor - s) < 2) {
 		return -1;
 	}
 
@@ -680,13 +680,16 @@ static char *
 _crop_sentence(char *sentence, size_t length)
 {
 	/* Skip type word, 7 characters (including $ and ,) */
+	if (length < NMEA_PREFIX_LENGTH + 4) {
+		return sentence;
+	}
 	sentence += NMEA_PREFIX_LENGTH + 2;
 
 	/* Null terminate before end of line/sentence, 2 characters */
 	sentence[length - 9] = '\0';
 
 	/* Remove checksum, if there is one */
-	if ('*' == sentence[length - 12]) {
+	if ((length >= 12) && ('*' == sentence[length - 12])) {
 		sentence[length - 12] = '\0';
 	}
 
