@@ -75,6 +75,49 @@ EGPSPDVersion SIM68MD::mPDVersion = EGPSPDVersion::Unknown;
 // Singleton pattern - single instance of the class
 SIM68MD *SIM68MD::theSingleInstance = nullptr;
 
+/// Преобразование UTC-даты/времени в Unix-время (time_t) без зависимости от TZ/mktime
+/// (алгоритм Хиннанта days_from_civil с проверкой календарных диапазонов).
+static bool utcToUnixTime(const std::tm &t, time_t &out)
+{
+	const int year = t.tm_year + 1900;
+	const int month = t.tm_mon + 1;
+	const int day = t.tm_mday;
+	const int hour = t.tm_hour;
+	const int min = t.tm_min;
+	const int sec = t.tm_sec;
+
+	if ((year < 1970) || (year > 2099) ||
+		(month < 1) || (month > 12) ||
+		(day < 1) || (day > 31) ||
+		(hour < 0) || (hour > 23) ||
+		(min < 0) || (min > 59) ||
+		(sec < 0) || (sec > 60))
+	{
+		return false;
+	}
+
+	static const uint8_t days_in_month[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	int max_day = days_in_month[month - 1];
+	if ((month == 2) && (((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0)))
+	{
+		max_day = 29;
+	}
+	if (day > max_day)
+	{
+		return false;
+	}
+
+	const int64_t y = year - (month <= 2 ? 1 : 0);
+	const int64_t era = (y >= 0 ? y : y - 399) / 400;
+	const uint64_t yoe = (uint64_t)(y - era * 400);
+	const uint64_t doy = (153 * (uint64_t)(month + (month > 2 ? -3 : 9)) + 2) / 5 + (uint64_t)(day - 1);
+	const uint64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	const int64_t days = era * 146097 + (int64_t)doe - 719468;
+
+	out = (time_t)(days * 86400LL + (int64_t)hour * 3600LL + (int64_t)min * 60LL + (int64_t)sec);
+	return true;
+}
+
 /*!
 	\brief Initialize single class instance
 	\param cfg Pointer to GPS configuration
@@ -85,13 +128,24 @@ SIM68MD *SIM68MD::init(SGPSConfig *cfg)
 	if (theSingleInstance == nullptr)
 	{
 		// Create instance and initialize base task class
-		theSingleInstance = new SIM68MD(cfg);
+		SIM68MD *inst = new SIM68MD(cfg);
+		if ((inst->mQueueSet == nullptr) || (inst->mReadySem == nullptr) || (inst->mStartSem == nullptr))
+		{
+			delete inst;
+			return nullptr;
+		}
 		// Подписка на task watchdog: ожидание в цикле ограничено TASK_MAX_BLOCK_TIME
-		theSingleInstance->mWdtSubscribe = true;
-		theSingleInstance->CBaseTask::init(GPSTASK_NAME, GPSTASK_STACKSIZE, cfg->prior, GPSTASK_LENGTH, cfg->cpu);
-		// Add task queue to queue set
-		xQueueAddToSet(theSingleInstance->mTaskQueue, theSingleInstance->mQueueSet);
-		// vTaskDelay(2);
+		inst->mWdtSubscribe = true;
+		inst->CBaseTask::init(GPSTASK_NAME, GPSTASK_STACKSIZE, cfg->prior, GPSTASK_LENGTH, cfg->cpu);
+		if (!inst->CBaseTask::isRun())
+		{
+			delete inst;
+			return nullptr;
+		}
+		// Ждём, пока run() добавит пустую mTaskQueue в mQueueSet до публикации singleton
+		xSemaphoreTake(inst->mReadySem, portMAX_DELAY);
+		theSingleInstance = inst;
+		xSemaphoreGive(inst->mStartSem);
 	}
 	return theSingleInstance;
 }
@@ -103,18 +157,16 @@ void SIM68MD::free()
 {
 	if (theSingleInstance != nullptr)
 	{
-		// Send task completion command
-		theSingleInstance->sendCmd(MSG_END_TASK);
-		// Wait for task completion
-		do
+		SIM68MD *inst = theSingleInstance;
+		if (inst->CBaseTask::isRun())
 		{
-			vTaskDelay(1);
+			STaskMessage msg = {};
+			msg.msgID = MSG_END_TASK;
+			inst->sendMessageFront(&msg, portMAX_DELAY);
+			inst->waitForExit();
 		}
-		while (theSingleInstance->mTaskQueue != nullptr);
-		vTaskDelay(1);
-		// Delete instance
-		delete theSingleInstance;
 		theSingleInstance = nullptr;
+		delete inst;
 	}
 }
 
@@ -142,7 +194,10 @@ SIM68MD::SIM68MD(SGPSConfig *cfg) : CBaseTask()
 
 	// Initialize data structures
 	std::memset(&mData, 0, sizeof(SGPSData));
+	std::memset(&mTime, 0, sizeof(std::tm));
 	mQueueSet = xQueueCreateSet(GPSTASK_LENGTH + GPS_EVEN_BUF);
+	mReadySem = xSemaphoreCreateBinary();
+	mStartSem = xSemaphoreCreateBinary();
 
 #if CONFIG_PM_ENABLE
 	// Create power management lock
@@ -156,7 +211,12 @@ SIM68MD::SIM68MD(SGPSConfig *cfg) : CBaseTask()
 SIM68MD::~SIM68MD()
 {
 	// Free queue and GPIO resources
-	vQueueDelete(mQueueSet);
+	if (mQueueSet != nullptr)
+		vQueueDelete(mQueueSet);
+	if (mReadySem != nullptr)
+		vSemaphoreDelete(mReadySem);
+	if (mStartSem != nullptr)
+		vSemaphoreDelete(mStartSem);
 #if CONFIG_PM_ENABLE
 	esp_pm_lock_delete(mPMLock);
 #endif
@@ -309,7 +369,6 @@ void SIM68MD::initUart()
 #endif
 		// Install UART driver
 		ESP_ERROR_CHECK(uart_driver_install(mConfig.port, GPS_RX_BUF, GPS_TX_BUF, GPS_EVEN_BUF, &m_uart_queue, intr_alloc_flags));
-		xQueueAddToSet(m_uart_queue, mQueueSet);
 		ESP_ERROR_CHECK(uart_param_config(mConfig.port, &uart_config));
 		ESP_ERROR_CHECK(uart_set_pin(mConfig.port, mConfig.pin_tx, mConfig.pin_rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
@@ -366,7 +425,11 @@ void SIM68MD::initUart()
 			}
 			uart_write_bytes(mConfig.port, cmd_on, strlen(cmd_on));
 			ESP_LOGD(TAG, "send %s", cmd_on);
-			uart_wait_tx_done(mConfig.port, 50);
+			esp_err_t tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(50));
+			if (tx_err != ESP_OK)
+			{
+				ESP_LOGW(TAG, "initUart cmd_on uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+			}
 		}
 		mRun = EGPSMode::Run;
 		mNoFixStart = esp_timer_get_time();
@@ -374,11 +437,20 @@ void SIM68MD::initUart()
 		{
 			if (mConfig.pin_tx != -1)
 			{
-				uart_write_bytes(mConfig.port, cmd_hot_on, strlen(cmd_on));
+				uart_write_bytes(mConfig.port, cmd_hot_on, strlen(cmd_hot_on));
 				ESP_LOGW(TAG, "send %s", cmd_hot_on);
 			}
 			firstStart = false;
 		}
+		// Опустошаем очередь UART до добавления в QueueSet (после detectVersion() и старта)
+		uart_disable_rx_intr(mConfig.port);
+		uart_disable_pattern_det_intr(mConfig.port);
+		uart_flush_input(mConfig.port);
+		xQueueReset(m_uart_queue);
+		xQueueAddToSet(m_uart_queue, mQueueSet);
+		ESP_ERROR_CHECK(uart_enable_pattern_det_baud_intr(mConfig.port, '\n', 1, 5, 0, 0));
+		ESP_ERROR_CHECK(uart_pattern_queue_reset(mConfig.port, GPS_EVEN_BUF));
+		uart_enable_rx_intr(mConfig.port);
 		// Reset data and flags
 		// mEventSend = false;
 		ESP_LOGI(TAG, "Run");
@@ -423,9 +495,12 @@ void SIM68MD::deinitUart(bool rtc)
 {
 	if (mRun == EGPSMode::Run)
 	{
-		xQueueRemoveFromSet(m_uart_queue, mQueueSet);
 		// Wait for transmission completion
-		ESP_ERROR_CHECK(uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(250)));
+		esp_err_t tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(250));
+		if (tx_err != ESP_OK)
+		{
+			ESP_LOGW(TAG, "deinitUart pre uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+		}
 		if (rtc)
 		{
 			// Send RTC command
@@ -454,8 +529,19 @@ void SIM68MD::deinitUart(bool rtc)
 		// Complete UART operation
 		if (mConfig.pin_tx != -1)
 		{
-			ESP_ERROR_CHECK(uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(150)));
+			tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(150));
+			if (tx_err != ESP_OK)
+			{
+				ESP_LOGW(TAG, "deinitUart post uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+			}
 		}
+		uart_disable_rx_intr(mConfig.port);
+		uart_disable_pattern_det_intr(mConfig.port);
+		uart_event_t ev;
+		while (xQueueReceive(m_uart_queue, &ev, 0) == pdTRUE)
+		{
+		}
+		xQueueRemoveFromSet(m_uart_queue, mQueueSet);
 		ESP_ERROR_CHECK(uart_driver_delete(mConfig.port));
 		m_uart_queue = nullptr;
 		if (mConfig.pin_tx != -1)
@@ -483,7 +569,11 @@ void SIM68MD::run()
 #endif
 	STaskMessage msg;
 	QueueSetMemberHandle_t xActivatedMember;
-	time_t count_time = 0;
+	int64_t count_time = 0;
+
+	xQueueAddToSet(mTaskQueue, mQueueSet);
+	xSemaphoreGive(mReadySem);
+	xSemaphoreTake(mStartSem, portMAX_DELAY);
 
 	vTaskDelay(pdMS_TO_TICKS(125));
 
@@ -492,9 +582,8 @@ void SIM68MD::run()
 		// Handle search timeouts
 		if (mWaitTime != 0)
 		{
-			time_t now;
-			time(&now);
-			if ((now - mStart_time) > mWaitTime)
+			int64_t now = esp_timer_get_time();
+			if ((now - mStart_time) > (int64_t)mWaitTime * 1000000LL)
 			{
 				mWaitTime = 0;
 				if (mRun == EGPSMode::Run)
@@ -508,7 +597,7 @@ void SIM68MD::run()
 					else
 						deinitUart(false);
 					if (mConfig.onDataRx != nullptr)
-						mConfig.onDataRx(&mData, mRun);
+						mConfig.onDataRx(&mData, mRun.load(std::memory_order_acquire));
 				}
 				else
 				{
@@ -522,7 +611,7 @@ void SIM68MD::run()
 					initUart();
 					if (mSearchTime > 0)
 					{
-						time(&mStart_time);
+						mStart_time = esp_timer_get_time();
 						mWaitTime = mSearchTime;
 					}
 				}
@@ -534,11 +623,11 @@ void SIM68MD::run()
 		if ((xActivatedMember = xQueueSelectFromSet(mQueueSet, TASK_MAX_BLOCK_TIME)) != nullptr)
 		{
 			// Process UART events
-			if ((mRun == EGPSMode::Run) && (xActivatedMember == m_uart_queue))
+			if ((mRun == EGPSMode::Run) && (m_uart_queue != nullptr) && (xActivatedMember == m_uart_queue))
 			{
 				uart_event_t event;
 				int pos, read_len;
-				while ((m_uart_queue != nullptr) && (xQueueReceive(m_uart_queue, &event, 0) == pdTRUE))
+				if (xQueueReceive(m_uart_queue, &event, 0) == pdTRUE)
 				{
 					switch (event.type)
 					{
@@ -547,12 +636,10 @@ void SIM68MD::run()
 					case UART_FIFO_OVF:
 						ESP_LOGW(TAG, "HW FIFO Overflow");
 						uart_flush(mConfig.port);
-						xQueueReset(m_uart_queue);
 						break;
 					case UART_BUFFER_FULL:
 						ESP_LOGW(TAG, "Ring Buffer Full");
 						uart_flush(mConfig.port);
-						xQueueReset(m_uart_queue);
 						break;
 					case UART_BREAK:
 						ESP_LOGD(TAG, "Rx Break");
@@ -618,7 +705,7 @@ void SIM68MD::run()
 			// Process task messages
 			else if (xActivatedMember == mTaskQueue)
 			{
-				while (getMessage(&msg))
+				if (getMessage(&msg))
 				{
 					switch (msg.msgID)
 					{
@@ -628,7 +715,7 @@ void SIM68MD::run()
 						mSearchTime = msg.paramID;
 						if (mSearchTime > 0)
 						{
-							time(&mStart_time);
+							mStart_time = esp_timer_get_time();
 							mWaitTime = 2 * mSearchTime;
 						}
 						else
@@ -646,7 +733,11 @@ void SIM68MD::run()
 									uart_write_bytes(mConfig.port, cmd_on1, strlen(cmd_on1));
 									ESP_LOGD(TAG, "send %s", cmd_on1);
 								}
-								uart_wait_tx_done(mConfig.port, 10);
+								esp_err_t tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(10));
+								if (tx_err != ESP_OK)
+								{
+									ESP_LOGW(TAG, "cmd_on1/2 uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+								}
 							}
 						}
 						break;
@@ -655,7 +746,7 @@ void SIM68MD::run()
 						deinitUart(msg.shortParam != 0);
 						if (msg.paramID > 0)
 						{
-							time(&mStart_time);
+							mStart_time = esp_timer_get_time();
 							mWaitTime = msg.paramID;
 						}
 						break;
@@ -680,8 +771,7 @@ void SIM68MD::run()
 		// Check GPS activity
 		if (mRun == EGPSMode::Run)
 		{
-			time_t now;
-			time(&now);
+			int64_t now = esp_timer_get_time();
 			if (count_time == 0)
 			{
 				count_time = now;
@@ -689,7 +779,7 @@ void SIM68MD::run()
 			}
 			else
 			{
-				if ((now - count_time) > CONFIG_SIM68MD_NMEA_TIMEOUT)
+				if ((now - count_time) > (int64_t)CONFIG_SIM68MD_NMEA_TIMEOUT * 1000000LL)
 				{
 					count_time = now;
 					if (mCount == 0)
@@ -720,6 +810,9 @@ void SIM68MD::run()
 endTask:
 	// Complete operation
 	deinitUart(true);
+	while (getMessage(&msg))
+	{
+	}
 	xQueueRemoveFromSet(mTaskQueue, mQueueSet);
 }
 
@@ -742,6 +835,8 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 		if (data->errors != 0)
 		{
 			ESP_LOGW(TAG, "The sentence struct contains parse errors!");
+			nmea_free(data);
+			return false;
 		}
 		else
 		{
@@ -775,9 +870,9 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 				{
 					mData.satellites = gpgga->n_satellites;
 				}
-				if (mData.altitude != gpgga->altitude)
+				if (mData.altitude != (float)gpgga->altitude)
 				{
-					mData.altitude = gpgga->altitude;
+					mData.altitude = (float)gpgga->altitude;
 				}
 				// Update coordinates
 				if (mData.longitude.degrees != gpgga->longitude.degrees)
@@ -785,9 +880,9 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 					mData.longitude.degrees = gpgga->longitude.degrees;
 					mEventSend = true;
 				}
-				if (mData.longitude.minutes != gpgga->longitude.minutes)
+				if (mData.longitude.minutes != (float)gpgga->longitude.minutes)
 				{
-					mData.longitude.minutes = gpgga->longitude.minutes;
+					mData.longitude.minutes = (float)gpgga->longitude.minutes;
 					mEventSend = true;
 				}
 				if (mData.longitude.cardinal != gpgga->longitude.cardinal)
@@ -800,9 +895,9 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 					mData.latitude.degrees = gpgga->latitude.degrees;
 					mEventSend = true;
 				}
-				if (mData.latitude.minutes != gpgga->latitude.minutes)
+				if (mData.latitude.minutes != (float)gpgga->latitude.minutes)
 				{
-					mData.latitude.minutes = gpgga->latitude.minutes;
+					mData.latitude.minutes = (float)gpgga->latitude.minutes;
 					mEventSend = true;
 				}
 				if (mData.latitude.cardinal != gpgga->latitude.cardinal)
@@ -821,33 +916,43 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 			{
 				// Process time data
 				nmea_gprmc_s *pos = (nmea_gprmc_s *)data;
-				mTime.tm_mday = pos->date_time.tm_mday;
-				mTime.tm_mon = pos->date_time.tm_mon;
-				mTime.tm_year = pos->date_time.tm_year;
-				mData.time = mktime(&mTime);
-				// Update speed and course (ground speed in knots -> km/h)
-				mData.speed = (float)(pos->gndspd_knots * 1.852);
-				mData.course = (float)pos->track_deg;
+				if (pos->valid)
+				{
+					mTime = pos->date_time;
+					time_t utc = 0;
+					if (utcToUnixTime(mTime, utc))
+					{
+						mData.time = utc;
+					}
+					// Update speed and course (ground speed in knots -> km/h)
+					mData.speed = (float)(pos->gndspd_knots * 1.852);
+					mData.course = (float)pos->track_deg;
+				}
 				if (mEventSend)
 				{
 					if (mFixChanged)
 					{
-						mFixChanged = false;
+						if ((mData.valid == 0) || pos->valid)
+							mFixChanged = false;
 #if (CONFIG_SIM68MD_SYNC_TIME == 1)
 						// Synchronize system time
-						if (mData.valid != 0)
+						if ((mData.valid != 0) && pos->valid && (mData.time != 0))
 						{
 							// После перезапуска командой настройки модуля сброшены - автосохранение
 							// включается заново, даже если часы уже верные
 							if (CDateTimeSystem::setDateTime(mData.time) || mRestarted)
 							{
 								mRestarted = false;
-								time(&mStart_time);
+								mStart_time = esp_timer_get_time();
 								mWaitTime = mSearchTime;
 								if ((mPDVersion != EGPSPDVersion::PD2) && (mConfig.pin_tx != -1))
 								{
 									uart_write_bytes(mConfig.port, cmd_auto_saving_enable, strlen(cmd_auto_saving_enable));
-									uart_wait_tx_done(mConfig.port, 10);
+									esp_err_t tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(10));
+									if (tx_err != ESP_OK)
+									{
+										ESP_LOGW(TAG, "cmd_auto_saving_enable uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+									}
 									ESP_LOGI(TAG, "send %s", cmd_auto_saving_enable);
 								}
 							}
@@ -859,7 +964,7 @@ bool SIM68MD::gps_decode(char *start, size_t length)
 					{
 						mEventSend = false;
 						if (mConfig.onDataRx != nullptr)
-							mConfig.onDataRx(&mData, mRun);
+							mConfig.onDataRx(&mData, mRun.load(std::memory_order_acquire));
 					}
 				}
 			}

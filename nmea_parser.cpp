@@ -107,16 +107,20 @@ nmea_date_parse(char *s, struct tm *date)
 	}
 
 	x = strtoul(s, &rv, 10);
-	date->tm_mday = x / 10000;
-	date->tm_mon = ((x % 10000) / 100) - 1;
-	date->tm_year = x % 100;
-
-	// Normalize tm_year according to C standard library
-	if (date->tm_year > 1900) { // ZDA message case
-		date->tm_year -= TM_YEAR_START;
-	} else { // RMC message case
-		date->tm_year += (RMC_YEAR_START - TM_YEAR_START);
+	if ((rv - s) != 6 || *rv != '\0') {
+		return -1;
 	}
+
+	int mday = (int)(x / 10000);
+	int mon = (int)((x % 10000) / 100) - 1;
+	int year = (int)(x % 100);
+	if (mday < 1 || mday > 31 || mon < 0 || mon > 11) {
+		return -1;
+	}
+
+	date->tm_mday = mday;
+	date->tm_mon = mon;
+	date->tm_year = year + (RMC_YEAR_START - TM_YEAR_START);
 
 	return 0;
 }
@@ -141,8 +145,8 @@ typedef int (*free_data_f)(nmea_s *);
 typedef int (*parse_f)(nmea_parser_s *, char *, int);
 
 typedef struct {
-	nmea_parser_s parser;
-	int errors;
+	nmea_t type;
+	char type_word[NMEA_PREFIX_LENGTH];
 
 	/* Functions */
 	allocate_data_f allocate_data;
@@ -168,20 +172,10 @@ typedef struct {
 
 #define INVALID_UNDULATION -9999.999
 
-static int nmea_gpgga_init(nmea_parser_s *parser);
 static int nmea_gpgga_allocate_data(nmea_parser_s *parser);
 static int nmea_gpgga_set_default(nmea_parser_s *parser);
 static int nmea_gpgga_free_data(nmea_s *data);
 static int nmea_gpgga_parse(nmea_parser_s *parser, char *value, int val_index);
-
-static int
-nmea_gpgga_init(nmea_parser_s *parser)
-{
-	/* Declare what sentence type to parse */
-	NMEA_PARSER_TYPE(parser, NMEA_GPGGA);
-	NMEA_PARSER_PREFIX(parser, "GPGGA");
-	return 0;
-}
 
 static int
 nmea_gpgga_allocate_data(nmea_parser_s *parser)
@@ -306,20 +300,10 @@ nmea_gpgga_parse(nmea_parser_s *parser, char *value, int val_index)
 #define NMEA_GPRMC_MAGVAR_DEG		9
 #define NMEA_GPRMC_MAGVAR_CARDINAL	10
 
-static int nmea_gprmc_init(nmea_parser_s *parser);
 static int nmea_gprmc_allocate_data(nmea_parser_s *parser);
 static int nmea_gprmc_set_default(nmea_parser_s *parser);
 static int nmea_gprmc_free_data(nmea_s *data);
 static int nmea_gprmc_parse(nmea_parser_s *parser, char *value, int val_index);
-
-static int
-nmea_gprmc_init(nmea_parser_s *parser)
-{
-	/* Declare what sentence type to parse */
-	NMEA_PARSER_TYPE(parser, NMEA_GPRMC);
-	NMEA_PARSER_PREFIX(parser, "GPRMC");
-	return 0;
-}
 
 static int
 nmea_gprmc_allocate_data(nmea_parser_s *parser)
@@ -459,20 +443,10 @@ nmea_gprmc_parse(nmea_parser_s *parser, char *value, int val_index)
 #define NMEA_GPGSA_HDOP 15
 #define NMEA_GPGSA_VDOP 16
 
-static int nmea_gpgsa_init(nmea_parser_s *parser);
 static int nmea_gpgsa_allocate_data(nmea_parser_s *parser);
 static int nmea_gpgsa_set_default(nmea_parser_s *parser);
 static int nmea_gpgsa_free_data(nmea_s *data);
 static int nmea_gpgsa_parse(nmea_parser_s *parser, char *value, int val_index);
-
-static int
-nmea_gpgsa_init(nmea_parser_s *parser)
-{
-	/* Declare what sentence type to parse */
-	NMEA_PARSER_TYPE(parser, NMEA_GPGSA);
-	NMEA_PARSER_PREFIX(parser, "GPGSA");
-	return 0;
-}
 
 static int
 nmea_gpgsa_allocate_data(nmea_parser_s *parser)
@@ -507,7 +481,7 @@ nmea_gpgsa_parse(nmea_parser_s *parser, char *value, int val_index)
 	switch (val_index) {
 	case NMEA_GPGSA_MODE:
 		data->mode = *value;
-		if (('M' != toupper(data->mode)) && ('A' != toupper(data->mode))) {
+		if (('M' != toupper((unsigned char)data->mode)) && ('A' != toupper((unsigned char)data->mode))) {
 			return -1;
 		}
 		break;
@@ -573,76 +547,60 @@ nmea_gpgsa_parse(nmea_parser_s *parser, char *value, int val_index)
 
 #define PARSER_COUNT 3
 
-static nmea_parser_module_s parsers[PARSER_COUNT];
+static const nmea_parser_module_s parsers[PARSER_COUNT] = {
+	{
+		NMEA_GPGGA,
+		{'G', 'P', 'G', 'G', 'A'},
+		nmea_gpgga_allocate_data,
+		nmea_gpgga_set_default,
+		nmea_gpgga_free_data,
+		nmea_gpgga_parse
+	},
+	{
+		NMEA_GPRMC,
+		{'G', 'P', 'R', 'M', 'C'},
+		nmea_gprmc_allocate_data,
+		nmea_gprmc_set_default,
+		nmea_gprmc_free_data,
+		nmea_gprmc_parse
+	},
+	{
+		NMEA_GPGSA,
+		{'G', 'P', 'G', 'S', 'A'},
+		nmea_gpgsa_allocate_data,
+		nmea_gpgsa_set_default,
+		nmea_gpgsa_free_data,
+		nmea_gpgsa_parse
+	}
+};
 
-static void
-nmea_load_parsers()
-{
-	int i = 0;
-	nmea_parser_module_s *parser;
-
-	parser = &(parsers[i]);
-	parser->allocate_data = nmea_gpgga_allocate_data;
-	parser->set_default = nmea_gpgga_set_default;
-	parser->free_data = nmea_gpgga_free_data;
-	parser->parse = nmea_gpgga_parse;
-	nmea_gpgga_init((nmea_parser_s *)parser);
-	i++;
-
-	parser = &(parsers[i]);
-	parser->allocate_data = nmea_gprmc_allocate_data;
-	parser->set_default = nmea_gprmc_set_default;
-	parser->free_data = nmea_gprmc_free_data;
-	parser->parse = nmea_gprmc_parse;
-	nmea_gprmc_init((nmea_parser_s *)parser);
-	i++;
-
-	parser = &(parsers[i]);
-	parser->allocate_data = nmea_gpgsa_allocate_data;
-	parser->set_default = nmea_gpgsa_set_default;
-	parser->free_data = nmea_gpgsa_free_data;
-	parser->parse = nmea_gpgsa_parse;
-	nmea_gpgsa_init((nmea_parser_s *)parser);
-}
-
-static nmea_parser_module_s *
+static const nmea_parser_module_s *
 nmea_get_parser_by_type(nmea_t type)
 {
 	int i;
 
 	for (i = 0; i < PARSER_COUNT; i++) {
-		if (type == parsers[i].parser.type) {
+		if (type == parsers[i].type) {
 			return &(parsers[i]);
 		}
 	}
 
-	return (nmea_parser_module_s *)NULL;
+	return NULL;
 }
 
-static nmea_parser_module_s *
+static const nmea_parser_module_s *
 nmea_get_parser_by_sentence(const char *sentence)
 {
 	int i;
 
 	for (i = 0; i < PARSER_COUNT; i++) {
 		/* compare only the sentence ID, ignore the talker ID */
-		if (0 == strncmp(sentence + 3, parsers[i].parser.type_word + 2, NMEA_PREFIX_LENGTH - 2)) {
+		if (0 == strncmp(sentence + 3, parsers[i].type_word + 2, NMEA_PREFIX_LENGTH - 2)) {
 			return &(parsers[i]);
 		}
 	}
 
-	return (nmea_parser_module_s *)NULL;
-}
-
-static void
-ensure_parsers_loaded()
-{
-	static bool loaded = false;
-
-	if (!loaded) {
-		nmea_load_parsers();
-		loaded = true;
-	}
+	return NULL;
 }
 
 /* =============== Основной код (из nmea.c) =============== */
@@ -727,13 +685,12 @@ nmea_get_type(const char *sentence)
 	if (NULL == sentence) {
 		return NMEA_UNKNOWN;
 	}
-	ensure_parsers_loaded();
-	nmea_parser_module_s *parser = nmea_get_parser_by_sentence(sentence);
+	const nmea_parser_module_s *parser = nmea_get_parser_by_sentence(sentence);
 	if (NULL == parser) {
 		return NMEA_UNKNOWN;
 	}
 
-	return parser->parser.type;
+	return parser->type;
 }
 
 static uint8_t
@@ -801,7 +758,10 @@ nmea_validate(const char *sentence, size_t length, int check_checksum)
 	}
 
 	/* check for checksum */
-	if (1 == check_checksum && 0 == nmea_has_checksum(sentence, length)) {
+	if (1 == check_checksum) {
+		if (0 != nmea_has_checksum(sentence, length)) {
+			return -1;
+		}
 		uint8_t actual_chk;
 		uint8_t expected_chk;
 		char checksum[3];
@@ -809,6 +769,9 @@ nmea_validate(const char *sentence, size_t length, int check_checksum)
 		checksum[0] = sentence[length - 4];
 		checksum[1] = sentence[length - 3];
 		checksum[2] = '\0';
+		if (!isxdigit((unsigned char)checksum[0]) || !isxdigit((unsigned char)checksum[1])) {
+			return -1;
+		}
 		actual_chk = nmea_get_checksum(sentence);
 		expected_chk = (uint8_t)strtol(checksum, NULL, 16);
 		if (expected_chk != actual_chk) {
@@ -822,13 +785,12 @@ nmea_validate(const char *sentence, size_t length, int check_checksum)
 void
 nmea_free(nmea_s *data)
 {
-	nmea_parser_module_s *parser;
+	const nmea_parser_module_s *parser;
 
 	if (NULL == data) {
 		return;
 	}
 
-	ensure_parsers_loaded();
 	parser = nmea_get_parser_by_type(data->type);
 	if (NULL == parser) {
 		return;
@@ -842,8 +804,10 @@ nmea_parse(char *sentence, size_t length, int check_checksum)
 {
 	unsigned int n_vals, val_index;
 	char *value, *val_string;
-	char *values[255];
-	nmea_parser_module_s *parser;
+	char *values[40];
+	const nmea_parser_module_s *module;
+	nmea_parser_s local_parser;
+	int errors;
 	nmea_t type;
 
 	/* Validate sentence string */
@@ -851,7 +815,6 @@ nmea_parse(char *sentence, size_t length, int check_checksum)
 		return (nmea_s *)NULL;
 	}
 
-	ensure_parsers_loaded();
 	type = nmea_get_type(sentence);
 	if (NMEA_UNKNOWN == type) {
 		return (nmea_s *)NULL;
@@ -870,20 +833,24 @@ nmea_parse(char *sentence, size_t length, int check_checksum)
 	}
 
 	/* Get the right parser */
-	parser = nmea_get_parser_by_type(type);
-	if (NULL == parser) {
+	module = nmea_get_parser_by_type(type);
+	if (NULL == module) {
 		return (nmea_s *)NULL;
 	}
 
+	memset(&local_parser, 0, sizeof(local_parser));
+	local_parser.type = module->type;
+	memcpy(local_parser.type_word, module->type_word, NMEA_PREFIX_LENGTH);
+
 	/* Allocate memory for parsed data */
-	parser->allocate_data((nmea_parser_s *)parser);
-	if (NULL == parser->parser.data) {
+	module->allocate_data(&local_parser);
+	if (NULL == local_parser.data) {
 		return (nmea_s *)NULL;
 	}
 
 	/* Set default values */
-	parser->set_default((nmea_parser_s *)parser);
-	parser->errors = 0;
+	module->set_default(&local_parser);
+	errors = 0;
 
 	/* Loop through the values and parse them... */
 	for (val_index = 0; val_index < n_vals; val_index++) {
@@ -892,13 +859,13 @@ nmea_parse(char *sentence, size_t length, int check_checksum)
 			continue;
 		}
 
-		if (-1 == parser->parse((nmea_parser_s *)parser, value, val_index)) {
-			parser->errors++;
+		if (-1 == module->parse(&local_parser, value, val_index)) {
+			errors++;
 		}
 	}
 
-	parser->parser.data->type = type;
-	parser->parser.data->errors = parser->errors;
+	local_parser.data->type = type;
+	local_parser.data->errors = errors;
 
-	return parser->parser.data;
+	return local_parser.data;
 }

@@ -11,9 +11,11 @@
 
 #include "sdkconfig.h"
 #include "CBaseTask.h"
+#include "freertos/semphr.h"
 
 #include "esp_pm.h"
 #include "driver/uart.h"
+#include <atomic>
 #include <ctime>
 
 #include "nmea_parser.h"
@@ -168,29 +170,33 @@ protected:
 	  В отличие от mFailed не сбрасывается при повторной инициализации и сне модуля -
 	  только первым разобранным предложением NMEA.
 	*/
-	bool mSilent = false;
+	std::atomic<bool> mSilent{false};
 	/** @brief Начало отсчёта работы без фиксации (esp_timer, мкс) */
 	int64_t mNoFixStart = 0;
 	/** @brief Число перезапусков модуля из-за долгого отсутствия фиксации */
-	uint16_t mRestarts = 0;
+	std::atomic<uint16_t> mRestarts{0};
 	/** @brief Модуль перезапущен командой - его настройки сброшены */
 	bool mRestarted = false;
 
 	/** @brief Event queue set for managing multiple queues */
-	QueueSetHandle_t mQueueSet;
+	QueueSetHandle_t mQueueSet = nullptr;
 	/** @brief UART event queue handle */
 	QueueHandle_t m_uart_queue = nullptr;
+	/** @brief Сигнал готовности QueueSet в run() */
+	SemaphoreHandle_t mReadySem = nullptr;
+	/** @brief Разрешение продолжить run() после публикации singleton */
+	SemaphoreHandle_t mStartSem = nullptr;
 	/** @brief Buffer for storing raw NMEA data received from the GPS module */
 	char mBuf[GPS_NMEA_BUF];
 
 	/** @brief Current operating mode of the GPS module */
-	EGPSMode mRun = EGPSMode::Unknown;
+	std::atomic<EGPSMode> mRun{EGPSMode::Unknown};
 	/** @brief Wait timer for timeout handling (in seconds) */
 	uint32_t mWaitTime = 0;
 	/** @brief Maximum satellite search time allowed */
 	uint32_t mSearchTime = 0;
-	/** @brief Start time for tracking search duration */
-	time_t mStart_time;
+	/** @brief Start time for tracking search duration (esp_timer, мкс) */
+	int64_t mStart_time = 0;
 
 	/** @brief Counter for successful NMEA parsing operations */
 	int16_t mCount = 0;
@@ -313,18 +319,18 @@ public:
 	 * @return Current EGPSMode state
 	 * Returns the current operating mode of the GPS module
 	 */
-	inline EGPSMode getState(){return mRun;};
+	inline EGPSMode getState() { return mRun.load(std::memory_order_acquire); };
 
 	/**
 	 * @brief Модуль молчит
 	 * @return true - в режиме Run не было NMEA дольше CONFIG_SIM68MD_NMEA_TIMEOUT и с тех пор
 	 * ни одного разобранного предложения
 	 */
-	inline bool isSilent() { return mSilent; }
+	inline bool isSilent() { return mSilent.load(std::memory_order_acquire); }
 
 	/**
 	 * @brief Число перезапусков модуля из-за долгого отсутствия фиксации
 	 * @return Счётчик с момента запуска драйвера
 	 */
-	inline uint16_t getRestarts() { return mRestarts; }
+	inline uint16_t getRestarts() { return mRestarts.load(std::memory_order_acquire); }
 };
