@@ -68,6 +68,21 @@ static const char *ack_mtk = "$PMTK001";
 #define GPS_PD_DETECT_ATTEMPTS 10		 ///< Number of UART event waits while probing the protocol
 #define GPS_PD_DETECT_TIMEOUT_MS 200 ///< Timeout per attempt (ms)
 #define NVS_GPS_PD_KEY "gpspd"		 ///< NVS key for the detected power-down protocol version
+#define NVS_GPS_BAUD_KEY "gpsbaud"	 ///< NVS key for the working GPS UART baudrate
+
+/// Стандартные скорости UART между 115200 и 9600 включительно.
+static constexpr int kStandardBaudrates[] = {115200, 57600, 38400, 19200, 14400, 9600};
+static constexpr size_t kStandardBaudCount = sizeof(kStandardBaudrates) / sizeof(kStandardBaudrates[0]);
+
+static bool isStandardBaudrate(int baud)
+{
+	for (int b : kStandardBaudrates)
+	{
+		if (b == baud)
+			return true;
+	}
+	return false;
+}
 
 bool SIM68MD::firstStart = false;
 EGPSPDVersion SIM68MD::mPDVersion = EGPSPDVersion::Unknown;
@@ -178,6 +193,21 @@ SIM68MD::SIM68MD(SGPSConfig *cfg) : CBaseTask()
 {
 	// Copy configuration
 	std::memcpy(&mConfig, cfg, sizeof(SGPSConfig));
+	mBaudrate = mConfig.baudrate;
+	mStoredBaudrate = 0;
+	mBaudConfirmed = false;
+	mBaudTryIndex = 0;
+
+	uint32_t storedBaud = 0;
+	if (CNvsSystem::restore(NVS_GPS_BAUD_KEY, storedBaud) != NVS_NONE)
+	{
+		if ((storedBaud == (uint32_t)mConfig.baudrate) || isStandardBaudrate((int)storedBaud))
+		{
+			mBaudrate = (int)storedBaud;
+			mStoredBaudrate = (int)storedBaud;
+			ESP_LOGI(TAG, "GPS baudrate restored from NVS: %d", mBaudrate);
+		}
+	}
 
 	// Configure GPIO interrupt pins if specified
 	if ((mConfig.pin_eint_in >= 0) && (mConfig.pin_eint0 >= 0))
@@ -268,25 +298,16 @@ void SIM68MD::selectVersion()
 	identifies the protocol from whichever acknowledgement comes back.
 	Falls back to the Kconfig default if the module stays silent.
 */
-void SIM68MD::detectVersion()
+bool SIM68MD::probeBaudrate()
 {
-	uint8_t stored;
-	if (CNvsSystem::restore(NVS_GPS_PD_KEY, stored) != NVS_NONE)
-	{
-		if ((stored == (uint8_t)EGPSPDVersion::PD1) || (stored == (uint8_t)EGPSPDVersion::PD2))
-		{
-			mPDVersion = (EGPSPDVersion)stored;
-			ESP_LOGI(TAG, "GPS protocol restored from NVS");
-			selectVersion();
-			return;
-		}
-	}
-
 	uart_flush_input(mConfig.port);
+	uart_pattern_queue_reset(mConfig.port, GPS_EVEN_BUF);
+	xQueueReset(m_uart_queue);
 	uart_write_bytes(mConfig.port, cmd_on_pair, strlen(cmd_on_pair));
 	uart_write_bytes(mConfig.port, cmd_on_mtk, strlen(cmd_on_mtk));
 	uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(50));
 
+	bool gotResponse = false;
 	uart_event_t event;
 	for (int i = 0; (i < GPS_PD_DETECT_ATTEMPTS) && (mPDVersion == EGPSPDVersion::Unknown); i++)
 	{
@@ -311,10 +332,16 @@ void SIM68MD::detectVersion()
 					if (strncmp(mBuf, ack_pair, strlen(ack_pair)) == 0)
 					{
 						mPDVersion = EGPSPDVersion::PD1;
+						gotResponse = true;
 					}
 					else if (strncmp(mBuf, ack_mtk, strlen(ack_mtk)) == 0)
 					{
 						mPDVersion = EGPSPDVersion::PD2;
+						gotResponse = true;
+					}
+					else if (nmea_validate(mBuf, (size_t)read_len, 1) == 0)
+					{
+						gotResponse = true;
 					}
 				}
 			}
@@ -324,6 +351,61 @@ void SIM68MD::detectVersion()
 			}
 			pos = uart_pattern_pop_pos(mConfig.port);
 		}
+	}
+	return gotResponse;
+}
+
+/*!
+	\brief Auto-detect the module's power-down command protocol
+	Probes the module with both $PAIR and $PMTK "power on" commands and
+	identifies the protocol from whichever acknowledgement comes back.
+	If probing at 115200 gets no response, falls back to 9600.
+	Falls back to the Kconfig default if the module stays silent.
+*/
+void SIM68MD::detectVersion()
+{
+	uint8_t stored;
+	if (CNvsSystem::restore(NVS_GPS_PD_KEY, stored) != NVS_NONE)
+	{
+		if ((stored == (uint8_t)EGPSPDVersion::PD1) || (stored == (uint8_t)EGPSPDVersion::PD2))
+		{
+			mPDVersion = (EGPSPDVersion)stored;
+			ESP_LOGI(TAG, "GPS protocol restored from NVS");
+			selectVersion();
+			return;
+		}
+	}
+
+	bool responded = probeBaudrate();
+	if (!responded)
+	{
+		const int origBaud = mBaudrate;
+		int candidates[kStandardBaudCount + 1];
+		const size_t count = getFallbackBaudrates(candidates, kStandardBaudCount + 1, origBaud);
+		for (size_t i = 0; i < count; i++)
+		{
+			const int candidate = candidates[i];
+			wdtReset();
+			ESP_LOGW(TAG, "GPS detect got no answer at %d, trying %d", mBaudrate, candidate);
+			if (uart_set_baudrate(mConfig.port, candidate) == ESP_OK)
+			{
+				if (probeBaudrate())
+				{
+					mBaudrate = candidate;
+					responded = true;
+					ESP_LOGI(TAG, "GPS detected at %d", mBaudrate);
+					break;
+				}
+			}
+		}
+		if (!responded)
+		{
+			uart_set_baudrate(mConfig.port, origBaud);
+		}
+	}
+	if (responded)
+	{
+		confirmBaudrate();
 	}
 
 	if (mPDVersion == EGPSPDVersion::Unknown)
@@ -343,6 +425,105 @@ void SIM68MD::detectVersion()
 }
 
 /*!
+	\brief Mark active baudrate as confirmed and save it to NVS if changed
+*/
+void SIM68MD::confirmBaudrate()
+{
+	mBaudConfirmed = true;
+	mBaudTryIndex = 0;
+	if ((mBaudrate > 0) && (mStoredBaudrate != mBaudrate))
+	{
+		if (CNvsSystem::save(NVS_GPS_BAUD_KEY, (uint32_t)mBaudrate) != NVS_NONE)
+		{
+			mStoredBaudrate = mBaudrate;
+			ESP_LOGI(TAG, "GPS baudrate saved to NVS: %d", mBaudrate);
+		}
+	}
+}
+
+size_t SIM68MD::getFallbackBaudrates(int *out, size_t maxCount, int initialBaud) const
+{
+	size_t count = 0;
+	auto addUnique = [&](int baud)
+	{
+		if ((baud <= 0) || (baud == initialBaud) || (count >= maxCount))
+			return;
+		for (size_t i = 0; i < count; i++)
+		{
+			if (out[i] == baud)
+				return;
+		}
+		out[count++] = baud;
+	};
+
+	// Если стартовали со скорости из NVS — сначала пробуем скорость по умолчанию из конфига,
+	// затем все стандартные скорости между 115200 и 9600.
+	addUnique(mConfig.baudrate);
+	for (int b : kStandardBaudrates)
+	{
+		addUnique(b);
+	}
+	return count;
+}
+
+int SIM68MD::nextFallbackBaudrate()
+{
+	const int initialBaud = (mStoredBaudrate != 0) ? mStoredBaudrate : mConfig.baudrate;
+	int candidates[kStandardBaudCount + 1];
+	const size_t count = getFallbackBaudrates(candidates, kStandardBaudCount + 1, initialBaud);
+	if (mBaudTryIndex >= count)
+		return 0;
+	return candidates[mBaudTryIndex++];
+}
+
+/*!
+	\brief Safely switch UART baudrate while running
+*/
+void SIM68MD::switchBaudrate(int baudrate)
+{
+	if ((mRun != EGPSMode::Run) || (m_uart_queue == nullptr))
+		return;
+
+	uart_disable_rx_intr(mConfig.port);
+	uart_disable_pattern_det_intr(mConfig.port);
+	uart_event_t ev;
+	while (xQueueReceive(m_uart_queue, &ev, 0) == pdTRUE)
+	{
+	}
+	xQueueRemoveFromSet(m_uart_queue, mQueueSet);
+
+	if (uart_set_baudrate(mConfig.port, baudrate) == ESP_OK)
+	{
+		mBaudrate = baudrate;
+		ESP_LOGW(TAG, "GPS UART baudrate switched to %d", mBaudrate);
+	}
+	uart_flush_input(mConfig.port);
+	xQueueReset(m_uart_queue);
+
+	if (mConfig.pin_tx != -1)
+	{
+		uart_write_bytes(mConfig.port, cmd_on, strlen(cmd_on));
+		if ((mSearchTime == 0) && (mPDVersion == EGPSPDVersion::PD2))
+		{
+			const char *al_cmd = (mConfig.pin_eint0 >= 0) ? cmd_on2 : cmd_on1;
+			uart_write_bytes(mConfig.port, al_cmd, strlen(al_cmd));
+		}
+		esp_err_t tx_err = uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(50));
+		if (tx_err != ESP_OK)
+		{
+			ESP_LOGW(TAG, "switchBaudrate uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
+		}
+	}
+
+	uart_flush_input(mConfig.port);
+	xQueueReset(m_uart_queue);
+	xQueueAddToSet(m_uart_queue, mQueueSet);
+	ESP_ERROR_CHECK(uart_enable_pattern_det_baud_intr(mConfig.port, '\n', 1, 5, 0, 0));
+	ESP_ERROR_CHECK(uart_pattern_queue_reset(mConfig.port, GPS_EVEN_BUF));
+	uart_enable_rx_intr(mConfig.port);
+}
+
+/*!
 	\brief Initialize UART interface
 */
 void SIM68MD::initUart()
@@ -351,7 +532,7 @@ void SIM68MD::initUart()
 	{
 		// Configure UART parameters
 		uart_config_t uart_config = {};
-		uart_config.baud_rate = mConfig.baudrate;
+		uart_config.baud_rate = mBaudrate;
 		uart_config.data_bits = UART_DATA_8_BITS;
 		uart_config.parity = UART_PARITY_DISABLE;
 		uart_config.stop_bits = UART_STOP_BITS_1;
@@ -477,6 +658,8 @@ void SIM68MD::checkNoFix()
 		mNoFixStart = now;
 		mRestarts++;
 		mRestarted = true;
+		mBaudConfirmed = false;
+		mBaudTryIndex = 0;
 		if (mConfig.pin_tx != -1)
 		{
 			uart_write_bytes(mConfig.port, cmd_reboot, strlen(cmd_reboot));
@@ -605,6 +788,9 @@ void SIM68MD::run()
 					{
 						// Данных не было - режим модуля неизвестен, будим полностью
 						mFailed = false;
+						mBaudConfirmed = false;
+						mBaudTryIndex = 0;
+						mBaudrate = (mStoredBaudrate != 0) ? mStoredBaudrate : mConfig.baudrate;
 						mRun = EGPSMode::Unknown;
 					}
 					// Reactivate search
@@ -668,6 +854,8 @@ void SIM68MD::run()
 										if (gps_decode(mBuf, read_len))
 										{
 											mCount++;
+											if (!mBaudConfirmed)
+												confirmBaudrate();
 											if (mSilent)
 											{
 												// Модуль снова отвечает - сообщить с ближайшим RMC
@@ -784,14 +972,27 @@ void SIM68MD::run()
 					count_time = now;
 					if (mCount == 0)
 					{
-						// Следующая инициализация должна разбудить модуль полностью
-						mFailed = true;
-						// Координаты без данных не подтверждаются: фиксация считается потерянной
-						mSilent = true;
-						mData.valid = 0;
-						// Call handler when no data
-						if (mConfig.onFailed != nullptr)
-							mConfig.onFailed(this);
+						const int altBaud = !mBaudConfirmed ? nextFallbackBaudrate() : 0;
+						if (altBaud != 0)
+						{
+							// Модуль не ответил на текущей скорости — пробуем следующую стандартную (115200..9600)
+							ESP_LOGW(TAG, "No NMEA at %d, trying %d", mBaudrate, altBaud);
+							switchBaudrate(altBaud);
+						}
+						else
+						{
+							// Следующая инициализация должна разбудить модуль полностью
+							mFailed = true;
+							mBaudConfirmed = false;
+							mBaudTryIndex = 0;
+							mBaudrate = (mStoredBaudrate != 0) ? mStoredBaudrate : mConfig.baudrate;
+							// Координаты без данных не подтверждаются: фиксация считается потерянной
+							mSilent = true;
+							mData.valid = 0;
+							// Call handler when no data
+							if (mConfig.onFailed != nullptr)
+								mConfig.onFailed(this);
+						}
 					}
 					else if (mCount > 0)
 					{

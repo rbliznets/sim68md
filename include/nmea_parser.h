@@ -131,6 +131,13 @@ void nmea_free(nmea_s *data);
  */
 nmea_s *nmea_parse(char *sentence, size_t length, int check_checksum);
 
+/**
+ * Validate an NMEA sentence framing and checksum.
+ *
+ * Returns 0 if valid, -1 otherwise.
+ */
+int nmea_validate(const char *sentence, size_t length, int check_checksum);
+
 #ifdef __cplusplus
 }
 #endif

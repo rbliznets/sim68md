@@ -718,7 +718,7 @@ nmea_has_checksum(const char *sentence, size_t length)
 	return -1;
 }
 
-static int
+extern "C" int
 nmea_validate(const char *sentence, size_t length, int check_checksum)
 {
 	const char *n;

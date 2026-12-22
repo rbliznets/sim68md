@@ -149,6 +149,14 @@ protected:
 
 	/** @brief Configuration parameters for the GPS module */
 	SGPSConfig mConfig;
+	/** @brief Active UART baudrate (restored from NVS or probed across 115200..9600) */
+	int mBaudrate = 115200;
+	/** @brief Last UART baudrate persisted in NVS (0 if not stored yet) */
+	int mStoredBaudrate = 0;
+	/** @brief True once the module has answered on mBaudrate (ACK or valid NMEA) */
+	bool mBaudConfirmed = false;
+	/** @brief Index of next candidate baudrate to try in the current init attempt */
+	uint8_t mBaudTryIndex = 0;
 	/** @brief Current GPS data received from the module */
 	SGPSData mData;
 	/** @brief Time structure used during parsing operations */
@@ -217,6 +225,33 @@ protected:
 
 	/** @brief Apply mPDVersion to the active command strings */
 	void selectVersion();
+
+	/**
+	 * @brief Probe the module on the currently configured UART baudrate
+	 * @return true if a protocol ACK ($PAIR001/$PMTK001) or valid NMEA sentence was received
+	 */
+	bool probeBaudrate();
+
+	/**
+	 * @brief Safely switch UART baudrate while in EGPSMode::Run (preserving QueueSet invariants)
+	 * @param[in] baudrate Target UART baudrate (e.g. 9600)
+	 */
+	void switchBaudrate(int baudrate);
+
+	/**
+	 * @brief Mark current mBaudrate as confirmed and persist it to NVS if changed
+	 */
+	void confirmBaudrate();
+
+	/**
+	 * @brief Return next untried standard baudrate between 115200 and 9600, or 0 if exhausted
+	 */
+	int nextFallbackBaudrate();
+
+	/**
+	 * @brief Build ordered list of fallback baudrates (starting with default if NVS differed, then 115200..9600)
+	 */
+	size_t getFallbackBaudrates(int *out, size_t maxCount, int initialBaud) const;
 
 	/**
 	 * @brief Перезапуск модуля, если NMEA идёт, а фиксации нет CONFIG_SIM68MD_NOFIX_RESTART минут
