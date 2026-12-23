@@ -23,8 +23,8 @@
 // UART configuration parameters
 #define GPS_TX_BUF (128 + 16)		   ///< UART transmit buffer size (bytes)
 #define GPS_NMEA_BUF 256			   ///< Maximum NMEA string length (bytes)
-#define GPS_RX_BUF (GPS_NMEA_BUF + 64) ///< UART receive buffer size (bytes)
-#define GPS_EVEN_BUF 10				   ///< UART event queue depth
+#define GPS_RX_BUF 1024				   ///< UART receive buffer size (bytes, covers full 1 Hz NMEA burst)
+#define GPS_EVEN_BUF 20				   ///< UART event queue depth
 #define GPS_INAVALID_DELAY 3		   ///< Wait in sec for valid data from GPS	   
 
 // GPS task control commands
@@ -139,6 +139,8 @@ protected:
 	static bool firstStart;
 	/** @brief Power-down command protocol version, auto-detected on first initUart() */
 	static EGPSPDVersion mPDVersion;
+	/** @brief True once mPDVersion was confirmed by NVS or module ACK ($PAIR001/$PMTK001) */
+	static bool mPDConfirmed;
 	/** @brief Counter for invalid data delay */
 	uint16_t mDelayNonValid = GPS_INAVALID_DELAY;
 
@@ -173,6 +175,10 @@ protected:
 	  как из состояния Unknown - с импульсами на обоих выводах.
 	*/
 	bool mFailed = false;
+	/** @brief Число подряд идущих сбоев тишины (0 сбрасывается первым разобранным NMEA) */
+	uint8_t mFailCount = 0;
+	/** @brief Время последнего завершения deinitUart() (esp_timer, мкс) для выдержки входа в сон */
+	int64_t mLastDeinitTime = 0;
 	/** @brief Модуль молчит: в режиме Run нет NMEA дольше CONFIG_SIM68MD_NMEA_TIMEOUT */
 	/*!
 	  В отличие от mFailed не сбрасывается при повторной инициализации и сне модуля -
@@ -225,6 +231,12 @@ protected:
 
 	/** @brief Apply mPDVersion to the active command strings */
 	void selectVersion();
+
+	/** @brief Set EINT_IN and EINT0 wakeup pins (direct GPIO or external callback) */
+	void setSleepPins(bool eint_in, bool eint0);
+
+	/** @brief Cleanly drain and remove m_uart_queue from mQueueSet without leaving stale tokens */
+	void removeUartQueueFromSet();
 
 	/**
 	 * @brief Probe the module on the currently configured UART baudrate
@@ -334,7 +346,7 @@ public:
 	 */
 	inline bool start(uint32_t search_time = 0)
 	{
-		return sendCmd(MSG_GPS_ON, 0, search_time);
+		return sendCmd(MSG_GPS_ON, 0, search_time, pdMS_TO_TICKS(50));
 	}
 
 	/**
@@ -346,7 +358,7 @@ public:
 	 */
 	inline bool stop(bool rtc_mode = false, uint32_t wake_after = 0)
 	{
-		return sendCmd(MSG_GPS_OFF, rtc_mode, wake_after);
+		return sendCmd(MSG_GPS_OFF, rtc_mode, wake_after, pdMS_TO_TICKS(50));
 	}
 
 	/**

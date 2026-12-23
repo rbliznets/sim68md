@@ -65,8 +65,15 @@ static const char *cmd_reboot = cmd_reboot_mtk;
 static const char *ack_pair = "$PAIR001";
 static const char *ack_mtk = "$PMTK001";
 
-#define GPS_PD_DETECT_ATTEMPTS 10		 ///< Number of UART event waits while probing the protocol
-#define GPS_PD_DETECT_TIMEOUT_MS 200 ///< Timeout per attempt (ms)
+#define GPS_PD_DETECT_TIMEOUT_MS 250 ///< Timeout waiting for UART activity per step (ms)
+#define GPS_PD_DETECT_MAX_MS 1000	 ///< Maximum total probe duration on a single baudrate (ms)
+#define GPS_EINT_PULSE_MS 20		 ///< Wakeup pulse width on EINT0 / EINT_IN (>= 10 ms per spec)
+#define GPS_RTC_WAKE_DELAY_MS 150	 ///< Boot/settling time after EINT0 pulse (exit from RTC/Backup)
+#define GPS_SLEEP_WAKE_DELAY_MS 50	 ///< Wake/settling time after EINT_IN pulse (exit from Sleep)
+#define GPS_MTK_WAKE_DELAY_MS 30	 ///< Settling time after UART wake preamble on PMTK modules
+#define GPS_DEINIT_SETTLE_MS 15		 ///< Keep UART TX idle HIGH after sleep command before deleting driver
+#define GPS_MIN_SLEEP_DWELL_MS 100	 ///< Minimum pause between deinitUart() and next initUart()
+#define GPS_REBOOT_WAIT_MS 200		 ///< Settling time after software reboot command on persistent silence
 #define NVS_GPS_PD_KEY "gpspd"		 ///< NVS key for the detected power-down protocol version
 #define NVS_GPS_BAUD_KEY "gpsbaud"	 ///< NVS key for the working GPS UART baudrate
 
@@ -86,6 +93,7 @@ static bool isStandardBaudrate(int baud)
 
 bool SIM68MD::firstStart = false;
 EGPSPDVersion SIM68MD::mPDVersion = EGPSPDVersion::Unknown;
+bool SIM68MD::mPDConfirmed = false;
 
 // Singleton pattern - single instance of the class
 SIM68MD *SIM68MD::theSingleInstance = nullptr;
@@ -263,7 +271,63 @@ SIM68MD::~SIM68MD()
 	}
 	else if (mConfig.onSleep != nullptr)
 	{
-		mConfig.onSleep(1, 1);
+		mConfig.onSleep(1, 0);
+	}
+}
+
+void SIM68MD::setSleepPins(bool eint_in, bool eint0)
+{
+	if ((mConfig.pin_eint_in >= 0) && (mConfig.pin_eint0 >= 0))
+	{
+		gpio_set_level((gpio_num_t)mConfig.pin_eint_in, eint_in ? 1 : 0);
+		gpio_set_level((gpio_num_t)mConfig.pin_eint0, eint0 ? 1 : 0);
+	}
+	else if (mConfig.onSleep != nullptr)
+	{
+		mConfig.onSleep(eint_in, eint0);
+	}
+}
+
+void SIM68MD::removeUartQueueFromSet()
+{
+	if (m_uart_queue == nullptr)
+		return;
+	uart_disable_rx_intr(mConfig.port);
+	uart_disable_pattern_det_intr(mConfig.port);
+
+	STaskMessage pending[GPSTASK_LENGTH];
+	size_t pendingCount = 0;
+	uart_event_t ev;
+	QueueSetMemberHandle_t member;
+	while ((member = xQueueSelectFromSet(mQueueSet, 0)) != nullptr)
+	{
+		if (member == m_uart_queue)
+		{
+			xQueueReceive(m_uart_queue, &ev, 0);
+		}
+		else if (member == mTaskQueue)
+		{
+			if (pendingCount < GPSTASK_LENGTH)
+			{
+				if (xQueueReceive(mTaskQueue, &pending[pendingCount], 0) == pdTRUE)
+					pendingCount++;
+			}
+			else
+			{
+				STaskMessage drop;
+				xQueueReceive(mTaskQueue, &drop, 0);
+			}
+		}
+	}
+	while (xQueueReceive(m_uart_queue, &ev, 0) == pdTRUE)
+	{
+	}
+	xQueueRemoveFromSet(m_uart_queue, mQueueSet);
+
+	// Возвращаем отложенные сообщения задачи в исходном FIFO-порядке
+	for (size_t i = pendingCount; i-- > 0;)
+	{
+		xQueueSendToFront(mTaskQueue, &pending[i], 0);
 	}
 }
 
@@ -309,8 +373,11 @@ bool SIM68MD::probeBaudrate()
 
 	bool gotResponse = false;
 	uart_event_t event;
-	for (int i = 0; (i < GPS_PD_DETECT_ATTEMPTS) && (mPDVersion == EGPSPDVersion::Unknown); i++)
+	const int64_t startTime = esp_timer_get_time();
+	while ((mPDVersion == EGPSPDVersion::Unknown) &&
+		   ((esp_timer_get_time() - startTime) < (int64_t)GPS_PD_DETECT_MAX_MS * 1000LL))
 	{
+		wdtReset();
 		if (xQueueReceive(m_uart_queue, &event, pdMS_TO_TICKS(GPS_PD_DETECT_TIMEOUT_MS)) != pdTRUE)
 		{
 			break; // module stayed silent
@@ -364,12 +431,14 @@ bool SIM68MD::probeBaudrate()
 */
 void SIM68MD::detectVersion()
 {
+	mPDVersion = EGPSPDVersion::Unknown;
 	uint8_t stored;
 	if (CNvsSystem::restore(NVS_GPS_PD_KEY, stored) != NVS_NONE)
 	{
 		if ((stored == (uint8_t)EGPSPDVersion::PD1) || (stored == (uint8_t)EGPSPDVersion::PD2))
 		{
 			mPDVersion = (EGPSPDVersion)stored;
+			mPDConfirmed = true;
 			ESP_LOGI(TAG, "GPS protocol restored from NVS");
 			selectVersion();
 			return;
@@ -415,10 +484,12 @@ void SIM68MD::detectVersion()
 #else
 		mPDVersion = EGPSPDVersion::PD2;
 #endif
+		mPDConfirmed = false;
 		ESP_LOGW(TAG, "GPS protocol autodetect got no answer, using Kconfig default");
 	}
 	else
 	{
+		mPDConfirmed = true;
 		CNvsSystem::save(NVS_GPS_PD_KEY, (uint8_t)mPDVersion);
 	}
 	selectVersion();
@@ -484,13 +555,7 @@ void SIM68MD::switchBaudrate(int baudrate)
 	if ((mRun != EGPSMode::Run) || (m_uart_queue == nullptr))
 		return;
 
-	uart_disable_rx_intr(mConfig.port);
-	uart_disable_pattern_det_intr(mConfig.port);
-	uart_event_t ev;
-	while (xQueueReceive(m_uart_queue, &ev, 0) == pdTRUE)
-	{
-	}
-	xQueueRemoveFromSet(m_uart_queue, mQueueSet);
+	removeUartQueueFromSet();
 
 	if (uart_set_baudrate(mConfig.port, baudrate) == ESP_OK)
 	{
@@ -530,6 +595,18 @@ void SIM68MD::initUart()
 {
 	if (mRun != EGPSMode::Run)
 	{
+		// Если модуль только что получил команду сна, даём ему завершить переход
+		// в сон до подачи импульса пробуждения (иначе импульс пройдёт «впустую» во время засыпания).
+		if (mLastDeinitTime != 0)
+		{
+			const int64_t elapsedMs = (esp_timer_get_time() - mLastDeinitTime) / 1000LL;
+			if ((elapsedMs >= 0) && (elapsedMs < GPS_MIN_SLEEP_DWELL_MS))
+			{
+				wdtReset();
+				vTaskDelay(pdMS_TO_TICKS((uint32_t)(GPS_MIN_SLEEP_DWELL_MS - elapsedMs)));
+			}
+		}
+
 		// Configure UART parameters
 		uart_config_t uart_config = {};
 		uart_config.baud_rate = mBaudrate;
@@ -561,36 +638,33 @@ void SIM68MD::initUart()
 		// Пробуждение модуля по выводам EINT0 (выход из RTC) и EINT_IN (выход из sleep).
 		// Состояние Unknown - первый initUart() после сброса CPU: модуль не обесточивался
 		// и может быть в любом режиме, поэтому выполняются обе последовательности.
-		if ((mConfig.pin_eint_in >= 0) && (mConfig.pin_eint0 >= 0))
+		const EGPSMode prevMode = mRun.load(std::memory_order_acquire);
+		const bool hasSleepPins = ((mConfig.pin_eint_in >= 0) && (mConfig.pin_eint0 >= 0)) || (mConfig.onSleep != nullptr);
+		if (hasSleepPins)
 		{
-			if ((mRun == EGPSMode::RTC) || (mRun == EGPSMode::Unknown))
+			if (prevMode == EGPSMode::Unknown)
 			{
-				// Выход из RTC: EINT0 вверх не менее 10 мс
-				gpio_set_level((gpio_num_t)mConfig.pin_eint0, 1);
-				vTaskDelay(pdMS_TO_TICKS(15));
-				gpio_set_level((gpio_num_t)mConfig.pin_eint0, 0);
+				// Гарантируем исходный неактивный уровень для чистого фронта EINT0
+				setSleepPins(true, false);
+				vTaskDelay(pdMS_TO_TICKS(5));
 			}
-			if ((mRun == EGPSMode::Sleep) || (mRun == EGPSMode::Unknown))
+			if ((prevMode == EGPSMode::RTC) || (prevMode == EGPSMode::Unknown))
 			{
-				// Выход из sleep: EINT_IN вниз не менее 10 мс, следом команда старта
-				gpio_set_level((gpio_num_t)mConfig.pin_eint_in, 0);
-				vTaskDelay(pdMS_TO_TICKS(15));
-				gpio_set_level((gpio_num_t)mConfig.pin_eint_in, 1);
+				// Выход из RTC: EINT0 вверх не менее 10 мс + время загрузки МК модуля
+				setSleepPins(true, true);
+				vTaskDelay(pdMS_TO_TICKS(GPS_EINT_PULSE_MS));
+				setSleepPins(true, false);
+				vTaskDelay(pdMS_TO_TICKS(GPS_RTC_WAKE_DELAY_MS));
+				wdtReset();
 			}
-		}
-		else if (mConfig.onSleep != nullptr)
-		{
-			if ((mRun == EGPSMode::RTC) || (mRun == EGPSMode::Unknown))
+			if ((prevMode == EGPSMode::Sleep) || (prevMode == EGPSMode::Unknown))
 			{
-				mConfig.onSleep(1, 1);
-				vTaskDelay(pdMS_TO_TICKS(15));
-				mConfig.onSleep(1, 0);
-			}
-			if ((mRun == EGPSMode::Sleep) || (mRun == EGPSMode::Unknown))
-			{
-				mConfig.onSleep(0, 0);
-				vTaskDelay(pdMS_TO_TICKS(15));
-				mConfig.onSleep(1, 0);
+				// Выход из sleep: EINT_IN вниз не менее 10 мс + стабилизация UART перед командой старта
+				setSleepPins(false, false);
+				vTaskDelay(pdMS_TO_TICKS(GPS_EINT_PULSE_MS));
+				setSleepPins(true, false);
+				vTaskDelay(pdMS_TO_TICKS(GPS_SLEEP_WAKE_DELAY_MS));
+				wdtReset();
 			}
 		}
 
@@ -599,10 +673,29 @@ void SIM68MD::initUart()
 		// в котором был до сброса.
 		if (mConfig.pin_tx != -1)
 		{
-			if (mPDVersion == EGPSPDVersion::Unknown)
+			if (!mPDConfirmed || (mPDVersion == EGPSPDVersion::Unknown))
 			{
 				// Определение протокола само отправляет команду старта обоих вариантов
 				detectVersion();
+			}
+			if (mFailCount >= 2)
+			{
+				// Повторная тишина после полного пробуждения — принудительный программный сброс чипа
+				mRestarted = true;
+				mRestarts++;
+				uart_write_bytes(mConfig.port, cmd_reboot, strlen(cmd_reboot));
+				uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(50));
+				ESP_LOGW(TAG, "GPS still silent (%u), send %s", (unsigned)mFailCount, cmd_reboot);
+				vTaskDelay(pdMS_TO_TICKS(GPS_REBOOT_WAIT_MS));
+				wdtReset();
+			}
+			if (mPDVersion == EGPSPDVersion::PD2)
+			{
+				// В режиме Standby ($PMTK161,0/1) первые байты по UART будят тактирование и теряются
+				static const char *kWakePreamble = "\r\n";
+				uart_write_bytes(mConfig.port, kWakePreamble, 2);
+				uart_wait_tx_done(mConfig.port, pdMS_TO_TICKS(20));
+				vTaskDelay(pdMS_TO_TICKS(GPS_MTK_WAKE_DELAY_MS));
 			}
 			uart_write_bytes(mConfig.port, cmd_on, strlen(cmd_on));
 			ESP_LOGD(TAG, "send %s", cmd_on);
@@ -717,14 +810,10 @@ void SIM68MD::deinitUart(bool rtc)
 			{
 				ESP_LOGW(TAG, "deinitUart post uart_wait_tx_done failed: %s", esp_err_to_name(tx_err));
 			}
+			// Удерживаем TX в высоком состоянии, пока модуль принимает команду сна
+			vTaskDelay(pdMS_TO_TICKS(GPS_DEINIT_SETTLE_MS));
 		}
-		uart_disable_rx_intr(mConfig.port);
-		uart_disable_pattern_det_intr(mConfig.port);
-		uart_event_t ev;
-		while (xQueueReceive(m_uart_queue, &ev, 0) == pdTRUE)
-		{
-		}
-		xQueueRemoveFromSet(m_uart_queue, mQueueSet);
+		removeUartQueueFromSet();
 		ESP_ERROR_CHECK(uart_driver_delete(mConfig.port));
 		m_uart_queue = nullptr;
 		if (mConfig.pin_tx != -1)
@@ -735,6 +824,7 @@ void SIM68MD::deinitUart(bool rtc)
 		{
 			esp_gpio_revoke(BIT64(mConfig.pin_rx));
 		}
+		mLastDeinitTime = esp_timer_get_time();
 		vTaskDelay(pdMS_TO_TICKS(1));
 #if CONFIG_PM_ENABLE
 		esp_pm_lock_release(mPMLock);
@@ -779,6 +869,13 @@ void SIM68MD::run()
 							deinitUart(true);
 					else
 						deinitUart(false);
+					// Страховочный таймер пробуждения: если сообщение onDataRx не дойдёт до владельца,
+					// драйвер не останется в сне навсегда (штатный MSG_GPS_OFF/ON сразу его перезапишет).
+					if (mSearchTime > 0)
+					{
+						mStart_time = esp_timer_get_time();
+						mWaitTime = mSearchTime;
+					}
 					if (mConfig.onDataRx != nullptr)
 						mConfig.onDataRx(&mData, mRun.load(std::memory_order_acquire));
 				}
@@ -854,6 +951,7 @@ void SIM68MD::run()
 										if (gps_decode(mBuf, read_len))
 										{
 											mCount++;
+											mFailCount = 0;
 											if (!mBaudConfirmed)
 												confirmBaudrate();
 											if (mSilent)
@@ -899,6 +997,14 @@ void SIM68MD::run()
 					{
 					case MSG_GPS_ON:
 						// Activate GPS with specified search time
+						if ((mRun != EGPSMode::Run) && mFailed)
+						{
+							mFailed = false;
+							mBaudConfirmed = false;
+							mBaudTryIndex = 0;
+							mBaudrate = (mStoredBaudrate != 0) ? mStoredBaudrate : mConfig.baudrate;
+							mRun = EGPSMode::Unknown;
+						}
 						initUart();
 						mSearchTime = msg.paramID;
 						if (mSearchTime > 0)
@@ -936,6 +1042,10 @@ void SIM68MD::run()
 						{
 							mStart_time = esp_timer_get_time();
 							mWaitTime = msg.paramID;
+						}
+						else
+						{
+							mWaitTime = 0;
 						}
 						break;
 					case MSG_END_TASK:
@@ -983,6 +1093,8 @@ void SIM68MD::run()
 						{
 							// Следующая инициализация должна разбудить модуль полностью
 							mFailed = true;
+							if (mFailCount < 255)
+								mFailCount++;
 							mBaudConfirmed = false;
 							mBaudTryIndex = 0;
 							mBaudrate = (mStoredBaudrate != 0) ? mStoredBaudrate : mConfig.baudrate;
